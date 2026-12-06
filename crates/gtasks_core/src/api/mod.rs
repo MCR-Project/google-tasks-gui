@@ -1,8 +1,15 @@
 use chrono::{DateTime, Utc};
+use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use std::time::Duration;
+use tokio::sync::{Mutex, RwLock};
 
+const MAX_TRANSIENT_ATTEMPTS: u32 = 3;
+
+/// A Google Tasks list resource.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TaskList {
     pub id: String,
@@ -10,7 +17,7 @@ pub struct TaskList {
     pub updated: Option<String>,
 }
 
-// Wrapper for the Google Tasks API client response
+/// Paginated response wrapper returned by the Google Tasks `users/@me/lists` endpoint.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TaskListsResponse {
     pub items: Option<Vec<TaskList>>,
@@ -18,34 +25,37 @@ pub struct TaskListsResponse {
     pub next_page_token: Option<String>,
 }
 
+/// Raw task resource returned by the Google Tasks v1 REST API.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TaskGet {
     pub id: String,
     pub title: Option<String>,
-    pub status: Option<String>,    // Task done or not
-    pub notes: Option<String>,     // description of the task
-    pub due: Option<String>,       // Deadline
-    pub completed: Option<String>, // Completion date of the task
-    pub parent: Option<String>,    // Parent task ID (in case of subtask)
-    pub updated: Option<String>,   // Last modification date
-    pub deleted: Option<bool>,     // Remote deletion status
+    pub status: Option<String>,
+    pub notes: Option<String>,
+    pub due: Option<String>,
+    pub completed: Option<String>,
+    pub parent: Option<String>,
+    pub updated: Option<String>,
+    pub deleted: Option<bool>,
 }
 
+/// Local SQLite-backed task model with offline dirty and soft-delete tracking.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TaskLocal {
     pub id: String,
     pub list_id: String,
     pub title: Option<String>,
-    pub is_completed: bool,                               // Task done or not
-    pub notes: Option<String>,                            // description of the task
-    pub due: Option<chrono::DateTime<chrono::Utc>>,       // Deadline
-    pub completed: Option<chrono::DateTime<chrono::Utc>>, // Completion date of the task
-    pub parent: Option<String>,                           // Parent task ID (in case of subtask)
-    pub updated: Option<chrono::DateTime<chrono::Utc>>,   // Last modification date
+    pub is_completed: bool,
+    pub notes: Option<String>,
+    pub due: Option<DateTime<Utc>>,
+    pub completed: Option<DateTime<Utc>>,
+    pub parent: Option<String>,
+    pub updated: Option<DateTime<Utc>>,
     pub is_dirty: bool,
     pub is_deleted: bool,
 }
 
+/// Paginated response wrapper returned by the Google Tasks `lists/{listId}/tasks` endpoint.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TasksResponse {
     pub items: Option<Vec<TaskGet>>,
@@ -53,7 +63,7 @@ pub struct TasksResponse {
     pub next_page_token: Option<String>,
 }
 
-/// Patch payload builder for updating task fields.
+/// Builder for partial `PATCH` updates against a Google Task.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct TaskPatch {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -67,55 +77,105 @@ pub struct TaskPatch {
 }
 
 impl TaskPatch {
+    /// Creates an empty [`TaskPatch`].
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Sets the task title.
     pub fn title(mut self, title: impl Into<String>) -> Self {
         self.title = Some(title.into());
         self
     }
 
+    /// Sets the task notes/description.
     pub fn notes(mut self, notes: impl Into<String>) -> Self {
         self.notes = Some(notes.into());
         self
     }
 
+    /// Sets completion status using Google Tasks `"completed"` / `"needsAction"` values.
     pub fn completed(mut self, completed: bool) -> Self {
-        self.status = Some(if completed {
-            "completed".to_string()
+        let status = if completed {
+            TaskStatus::Completed
         } else {
-            "needsAction".to_string()
-        });
+            TaskStatus::NeedsAction
+        };
+        self.status = Some(status.as_str().to_string());
         self
     }
 
-    pub fn due(mut self, due: &chrono::DateTime<chrono::Utc>) -> Self {
+    /// Sets the RFC3339 due timestamp.
+    pub fn due(mut self, due: &DateTime<Utc>) -> Self {
         self.due = Some(due.to_rfc3339());
         self
     }
 }
 
-// API
-#[derive(Debug, Clone)]
+/// Asynchronous client for the Google Tasks v1 REST API.
+///
+/// Features connection/request timeouts, singleflight 401 access-token refresh,
+/// and bounded exponential backoff with jitter on HTTP 429 and 5xx errors.
+#[derive(Clone)]
 pub struct GoogleTasksClient {
     pub client: reqwest::Client,
     pub access_token: Arc<RwLock<String>>,
+    refresh_lock: Arc<Mutex<()>>,
+}
+
+impl fmt::Debug for GoogleTasksClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GoogleTasksClient")
+            .field("access_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+fn encode_path_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Computes bounded exponential backoff with jitter (`200ms * 2^attempt + 0..=100ms`),
+/// honoring numeric `Retry-After` headers clamped to `1..=10` seconds.
+pub fn retry_backoff_duration(attempt: u32, retry_after_header: Option<&str>) -> Duration {
+    if let Some(secs) = retry_after_header.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return Duration::from_secs(secs.clamp(1, 10));
+    }
+    let exp_ms = 200u64.saturating_mul(1u64 << attempt.min(4)).min(3200);
+    let jitter_ms = rand::thread_rng().gen_range(0..=100);
+    Duration::from_millis(exp_ms + jitter_ms)
 }
 
 impl GoogleTasksClient {
+    /// Creates a new [`GoogleTasksClient`] with 10s connect and 30s request timeouts.
     pub fn new(access_token: String) -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
         Self {
-            client: reqwest::Client::new(),
+            client,
             access_token: Arc::new(RwLock::new(access_token)),
+            refresh_lock: Arc::new(Mutex::new(())),
         }
     }
 
+    /// Returns a snapshot of the current bearer access token.
     pub async fn get_access_token(&self) -> String {
         self.access_token.read().await.clone()
     }
 
-    // Get the list of task lists for the authenticated user
+    /// Fetches all task lists for the authenticated user, automatically following `nextPageToken`.
     pub async fn get_task_lists(&self) -> crate::Result<Vec<TaskList>> {
         let url = "https://www.googleapis.com/tasks/v1/users/@me/lists";
         let mut all_lists = Vec::new();
@@ -147,7 +207,7 @@ impl GoogleTasksClient {
         Ok(all_lists)
     }
 
-    // Create a new task list
+    /// Creates a new remote Google Task list with `title`.
     pub async fn create_task_list(&self, title: &str) -> crate::Result<TaskList> {
         let url = "https://www.googleapis.com/tasks/v1/users/@me/lists";
         let payload = serde_json::json!({ "title": title });
@@ -159,10 +219,11 @@ impl GoogleTasksClient {
         Ok(created)
     }
 
+    /// Deletes a remote Google Task list by ID (`404`/`204` treated as already deleted).
     pub async fn delete_task_list(&self, list_id: &str) -> crate::Result<()> {
         let url = format!(
             "https://www.googleapis.com/tasks/v1/users/@me/lists/{}",
-            list_id
+            encode_path_segment(list_id)
         );
         let response = self
             .execute_with_retry(|client, token| client.delete(&url).bearer_auth(token))
@@ -176,16 +237,16 @@ impl GoogleTasksClient {
         Ok(())
     }
 
-    // Get the tasks for a specific task list
+    /// Fetches tasks for `list_id`, optionally filtered by an `updated_min` RFC3339 delta timestamp.
     pub async fn get_tasks(
         &self,
         list_id: &str,
         show_completed: bool,
-        updated_min: Option<&chrono::DateTime<chrono::Utc>>,
+        updated_min: Option<&DateTime<Utc>>,
     ) -> crate::Result<Vec<TaskGet>> {
         let url = format!(
             "https://www.googleapis.com/tasks/v1/lists/{}/tasks",
-            list_id
+            encode_path_segment(list_id)
         );
 
         let updated_min_str = updated_min.map(|dt| dt.to_rfc3339());
@@ -225,14 +286,11 @@ impl GoogleTasksClient {
         Ok(all_tasks)
     }
 
-    pub async fn create_task(
-        &self,
-        list_id: &str,
-        task: &TaskLocal,
-    ) -> crate::Result<TaskGet> {
+    /// Creates a new task in `list_id` from a local task representation.
+    pub async fn create_task(&self, list_id: &str, task: &TaskLocal) -> crate::Result<TaskGet> {
         let url = format!(
             "https://www.googleapis.com/tasks/v1/lists/{}/tasks",
-            list_id
+            encode_path_segment(list_id)
         );
         let body = serde_json::json!({
             "title": task.title,
@@ -249,6 +307,7 @@ impl GoogleTasksClient {
         Ok(created_task)
     }
 
+    /// Applies a partial [`TaskPatch`] to `task_id` in `list_id`.
     pub async fn patch_task(
         &self,
         list_id: &str,
@@ -256,7 +315,9 @@ impl GoogleTasksClient {
         patch: &TaskPatch,
     ) -> crate::Result<TaskGet> {
         let url = format!(
-            "https://www.googleapis.com/tasks/v1/lists/{list_id}/tasks/{task_id}"
+            "https://www.googleapis.com/tasks/v1/lists/{}/tasks/{}",
+            encode_path_segment(list_id),
+            encode_path_segment(task_id)
         );
         let response = self
             .execute_with_retry(|client, token| client.patch(&url).bearer_auth(token).json(patch))
@@ -266,6 +327,7 @@ impl GoogleTasksClient {
         Ok(updated_task)
     }
 
+    /// Updates task fields using optional parameters built into a [`TaskPatch`].
     pub async fn update_task(
         &self,
         list_id: &str,
@@ -273,7 +335,7 @@ impl GoogleTasksClient {
         title: Option<&str>,
         notes: Option<&str>,
         completed: Option<bool>,
-        due: Option<&chrono::DateTime<chrono::Utc>>,
+        due: Option<&DateTime<Utc>>,
     ) -> crate::Result<TaskGet> {
         let mut patch = TaskPatch::new();
         if let Some(t) = title {
@@ -291,6 +353,7 @@ impl GoogleTasksClient {
         self.patch_task(list_id, task_id, &patch).await
     }
 
+    /// Toggles a task's completion status remotely.
     pub async fn toggle_task_completion(
         &self,
         list_id: &str,
@@ -305,32 +368,84 @@ impl GoogleTasksClient {
         &self,
         build_request: impl Fn(&reqwest::Client, &str) -> reqwest::RequestBuilder,
     ) -> crate::Result<reqwest::Response> {
-        let token = self.access_token.read().await.clone();
-        let request = build_request(&self.client, &token);
-        let response = request.send().await?;
+        let mut attempt: u32 = 0;
+        let mut did_refresh = false;
 
-        if response.status() == reqwest::StatusCode::UNAUTHORIZED {
-            if let Ok(refresh_token) = crate::auth::keyring::get_refresh_token() {
-                if let Ok(token_response) = crate::auth::refresh_access_token(&refresh_token).await
+        loop {
+            let token = self.access_token.read().await.clone();
+            let request = build_request(&self.client, &token);
+            let response = match request.send().await {
+                Ok(resp) => resp,
+                Err(err)
+                    if (err.is_timeout() || err.is_connect())
+                        && attempt + 1 < MAX_TRANSIENT_ATTEMPTS =>
                 {
-                    let mut token_writer = self.access_token.write().await;
-                    *token_writer = token_response.access_token.clone();
-
-                    let retry_token = build_request(&self.client, &token_response.access_token);
-                    return Ok(retry_token.send().await?);
+                    let delay = retry_backoff_duration(attempt, None);
+                    tracing::warn!(
+                        "Transient HTTP transport error ({}); retrying in {:?}...",
+                        err,
+                        delay
+                    );
+                    tokio::time::sleep(delay).await;
+                    attempt += 1;
+                    continue;
                 }
+                Err(err) => return Err(err.into()),
+            };
+
+            let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED && !did_refresh {
+                did_refresh = true;
+                let _guard = self.refresh_lock.lock().await;
+                let latest = self.access_token.read().await.clone();
+                if latest != token {
+                    continue;
+                }
+
+                if let Ok(Ok(refresh_token)) =
+                    tokio::task::spawn_blocking(crate::auth::keyring::get_refresh_token).await
+                {
+                    if let Ok(token_response) =
+                        crate::auth::refresh_access_token(&refresh_token).await
+                    {
+                        let mut token_writer = self.access_token.write().await;
+                        *token_writer = token_response.access_token;
+                        continue;
+                    }
+                }
+                return Ok(response);
             }
+
+            if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+                && attempt + 1 < MAX_TRANSIENT_ATTEMPTS
+            {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok());
+                let delay = retry_backoff_duration(attempt, retry_after);
+                tracing::warn!(
+                    "Google Tasks API returned {}; backing off for {:?} (attempt {}/{})...",
+                    status,
+                    delay,
+                    attempt + 1,
+                    MAX_TRANSIENT_ATTEMPTS
+                );
+                tokio::time::sleep(delay).await;
+                attempt += 1;
+                continue;
+            }
+
+            return Ok(response);
         }
-        Ok(response)
     }
 
-    pub async fn delete_task(
-        &self,
-        list_id: &str,
-        task_id: &str,
-    ) -> crate::Result<()> {
+    /// Deletes a remote task (`404` treated as already deleted).
+    pub async fn delete_task(&self, list_id: &str, task_id: &str) -> crate::Result<()> {
         let url = format!(
-            "https://www.googleapis.com/tasks/v1/lists/{list_id}/tasks/{task_id}"
+            "https://www.googleapis.com/tasks/v1/lists/{}/tasks/{}",
+            encode_path_segment(list_id),
+            encode_path_segment(task_id)
         );
 
         let response = self
@@ -345,6 +460,7 @@ impl GoogleTasksClient {
 }
 
 impl TaskLocal {
+    /// Converts a remote [`TaskGet`] payload into a clean [`TaskLocal`] model for `list_id`.
     pub fn from_task_get(task_get: TaskGet, list_id: String) -> Self {
         let due = task_get.due.as_ref().and_then(|due_str| {
             DateTime::parse_from_rfc3339(due_str)
@@ -365,12 +481,14 @@ impl TaskLocal {
         });
         let is_dirty = false;
         let is_deleted = task_get.deleted.unwrap_or(false);
+        let is_completed =
+            task_get.status.as_deref().map(TaskStatus::from) == Some(TaskStatus::Completed);
 
         TaskLocal {
             id: task_get.id,
             list_id,
             title: task_get.title,
-            is_completed: task_get.status.map(|s| s == "completed").unwrap_or(false),
+            is_completed,
             notes: task_get.notes,
             due,
             completed,
@@ -381,14 +499,17 @@ impl TaskLocal {
         }
     }
 
+    /// Returns `true` if the task has an unsynced local-only ID (`""` or `"local_*"`).
     pub fn is_local_id(&self) -> bool {
         TaskId::new(&self.id).is_local()
     }
 
+    /// Returns `true` if the task belongs to an unsynced local-only list (`"list_*"`).
     pub fn is_local_list(&self) -> bool {
         TaskListId::new(&self.list_id).is_local()
     }
 
+    /// Returns a cloned [`TaskLocal`] with `is_completed` toggled and `completed` timestamp updated.
     pub fn toggle_task_completion(&self) -> TaskLocal {
         let mut updated_task = self.clone();
         updated_task.is_completed = !self.is_completed;
@@ -401,6 +522,7 @@ impl TaskLocal {
     }
 }
 
+/// Completion state representation matching Google Tasks API `"needsAction"` / `"completed"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskStatus {
@@ -409,6 +531,7 @@ pub enum TaskStatus {
 }
 
 impl TaskStatus {
+    /// Returns the Google Tasks API string representation (`"needsAction"` or `"completed"`).
     pub fn as_str(&self) -> &'static str {
         match self {
             TaskStatus::NeedsAction => "needsAction",
@@ -426,6 +549,7 @@ impl From<&str> for TaskStatus {
     }
 }
 
+/// Strongly-typed task identifier wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TaskId(pub String);
@@ -444,12 +568,13 @@ impl TaskId {
     }
 }
 
-impl std::fmt::Display for TaskId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TaskId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
 }
 
+/// Strongly-typed task list identifier wrapper.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TaskListId(pub String);
@@ -468,56 +593,124 @@ impl TaskListId {
     }
 }
 
-impl std::fmt::Display for TaskListId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TaskListId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.0)
     }
 }
 
-#[allow(async_fn_in_trait)]
+/// Trait abstracting Google Tasks API operations for testing and dependency injection.
 pub trait TasksApi: Send + Sync {
-
-    async fn get_task_lists(&self) -> crate::Result<Vec<TaskList>>;
-    async fn create_task_list(&self, title: &str) -> crate::Result<TaskList>;
-    async fn delete_task_list(&self, list_id: &str) -> crate::Result<()>;
-    async fn get_tasks(
+    fn get_task_lists(&self) -> impl Future<Output = crate::Result<Vec<TaskList>>> + Send;
+    fn create_task_list(&self, title: &str) -> impl Future<Output = crate::Result<TaskList>> + Send;
+    fn delete_task_list(&self, list_id: &str) -> impl Future<Output = crate::Result<()>> + Send;
+    fn get_tasks(
         &self,
         list_id: &str,
         show_completed: bool,
-        updated_min: Option<&chrono::DateTime<chrono::Utc>>,
-    ) -> crate::Result<Vec<TaskGet>>;
-    async fn create_task(&self, list_id: &str, task: &TaskLocal) -> crate::Result<TaskGet>;
-    async fn patch_task(&self, list_id: &str, task_id: &str, patch: &TaskPatch) -> crate::Result<TaskGet>;
-    async fn delete_task(&self, list_id: &str, task_id: &str) -> crate::Result<()>;
+        updated_min: Option<&DateTime<Utc>>,
+    ) -> impl Future<Output = crate::Result<Vec<TaskGet>>> + Send;
+    fn create_task(
+        &self,
+        list_id: &str,
+        task: &TaskLocal,
+    ) -> impl Future<Output = crate::Result<TaskGet>> + Send;
+    fn patch_task(
+        &self,
+        list_id: &str,
+        task_id: &str,
+        patch: &TaskPatch,
+    ) -> impl Future<Output = crate::Result<TaskGet>> + Send;
+    fn delete_task(
+        &self,
+        list_id: &str,
+        task_id: &str,
+    ) -> impl Future<Output = crate::Result<()>> + Send;
 }
 
 impl TasksApi for GoogleTasksClient {
-    async fn get_task_lists(&self) -> crate::Result<Vec<TaskList>> {
-        self.get_task_lists().await
+    fn get_task_lists(&self) -> impl Future<Output = crate::Result<Vec<TaskList>>> + Send {
+        self.get_task_lists()
     }
-    async fn create_task_list(&self, title: &str) -> crate::Result<TaskList> {
-        self.create_task_list(title).await
+    fn create_task_list(&self, title: &str) -> impl Future<Output = crate::Result<TaskList>> + Send {
+        self.create_task_list(title)
     }
-    async fn delete_task_list(&self, list_id: &str) -> crate::Result<()> {
-        self.delete_task_list(list_id).await
+    fn delete_task_list(&self, list_id: &str) -> impl Future<Output = crate::Result<()>> + Send {
+        self.delete_task_list(list_id)
     }
-    async fn get_tasks(
+    fn get_tasks(
         &self,
         list_id: &str,
         show_completed: bool,
-        updated_min: Option<&chrono::DateTime<chrono::Utc>>,
-    ) -> crate::Result<Vec<TaskGet>> {
-        self.get_tasks(list_id, show_completed, updated_min).await
+        updated_min: Option<&DateTime<Utc>>,
+    ) -> impl Future<Output = crate::Result<Vec<TaskGet>>> + Send {
+        self.get_tasks(list_id, show_completed, updated_min)
     }
-    async fn create_task(&self, list_id: &str, task: &TaskLocal) -> crate::Result<TaskGet> {
-        self.create_task(list_id, task).await
+    fn create_task(
+        &self,
+        list_id: &str,
+        task: &TaskLocal,
+    ) -> impl Future<Output = crate::Result<TaskGet>> + Send {
+        self.create_task(list_id, task)
     }
-    async fn patch_task(&self, list_id: &str, task_id: &str, patch: &TaskPatch) -> crate::Result<TaskGet> {
-        self.patch_task(list_id, task_id, patch).await
+    fn patch_task(
+        &self,
+        list_id: &str,
+        task_id: &str,
+        patch: &TaskPatch,
+    ) -> impl Future<Output = crate::Result<TaskGet>> + Send {
+        self.patch_task(list_id, task_id, patch)
     }
-    async fn delete_task(&self, list_id: &str, task_id: &str) -> crate::Result<()> {
-        self.delete_task(list_id, task_id).await
+    fn delete_task(
+        &self,
+        list_id: &str,
+        task_id: &str,
+    ) -> impl Future<Output = crate::Result<()>> + Send {
+        self.delete_task(list_id, task_id)
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    #[test]
+    fn test_task_patch_serialization() {
+        let patch = TaskPatch::new()
+            .title("Deploy v0.1.3")
+            .completed(true);
+        let json = serde_json::to_value(&patch).expect("serialize patch");
+        assert_eq!(json["title"], "Deploy v0.1.3");
+        assert_eq!(json["status"], "completed");
+        assert!(json.get("notes").is_none());
+        assert!(json.get("due").is_none());
+    }
+
+    #[test]
+    fn test_task_status_conversion() {
+        assert_eq!(TaskStatus::from("completed"), TaskStatus::Completed);
+        assert_eq!(TaskStatus::from("needsAction"), TaskStatus::NeedsAction);
+        assert_eq!(TaskStatus::Completed.as_str(), "completed");
+        assert_eq!(TaskStatus::NeedsAction.as_str(), "needsAction");
+    }
+
+    #[test]
+    fn test_client_debug_redacts_token() {
+        let client = GoogleTasksClient::new("ya29.very-secret-bearer".to_string());
+        let dbg = format!("{client:?}");
+        assert!(!dbg.contains("very-secret-bearer"));
+        assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn test_retry_backoff_duration_bounds() {
+        let d0 = retry_backoff_duration(0, None);
+        assert!(d0 >= Duration::from_millis(200) && d0 <= Duration::from_millis(300));
+
+        let d2 = retry_backoff_duration(2, None);
+        assert!(d2 >= Duration::from_millis(800) && d2 <= Duration::from_millis(900));
+
+        assert_eq!(retry_backoff_duration(0, Some("4")), Duration::from_secs(4));
+        assert_eq!(retry_backoff_duration(0, Some("999")), Duration::from_secs(10));
+    }
+}

@@ -1,41 +1,46 @@
-# gtasks_core
+# gtasks_core — Rust SDK for Google Tasks API v1
 
 [![Crates.io](https://img.shields.io/crates/v/gtasks_core.svg?style=flat-square)](https://crates.io/crates/gtasks_core)
 [![docs.rs](https://img.shields.io/docsrs/gtasks_core?style=flat-square)](https://docs.rs/gtasks_core)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](https://opensource.org/licenses/MIT)
-[![Build Status](https://img.shields.io/github/actions/workflow/status/MCR-Project/google-tasks-gui/ci.yml?branch=main&style=flat-square)](https://github.com/MCR-Project/google-tasks-gui)
+[![CI](https://img.shields.io/github/actions/workflow/status/MCR-Project/google-tasks-gui/ci.yml?branch=main&style=flat-square)](https://github.com/MCR-Project/google-tasks-gui/actions/workflows/ci.yml)
 
-`gtasks_core` is an offline-first, thread-safe Rust SDK and engine for the **Google Tasks API**. 
+**`gtasks_core`** is an ergonomic, batteries-included async **Rust SDK for the Google Tasks API v1** (`googleapis.com/tasks/v1`).
 
-Designed as the core foundation for terminal (TUI) and graphical (GUI) task managers, `gtasks_core` provides zero-hassle OAuth 2.0 PKCE authentication, automatic OS keyring credential persistence, thread-safe SQLite local caching, background delta synchronization, and natural-language date parsing.
-
----
-
-## ✨ Features
-
-* 🔐 **Automatic OAuth 2.0 + PKCE:** Handles the browser authentication handshake and securely persists refresh tokens in system secret stores (D-Bus Secret Service, KWallet, macOS Keychain).
-* 🔄 **Bidirectional Delta Synchronization:** Periodically synchronizes remote modifications using `updatedMin` RFC3339 timestamps while maintaining local dirty states for offline operations.
-* 📴 **Offline-First SQLite Cache:** High-performance, thread-safe SQLite persistence layer powered by `rusqlite` for local read/write performance.
-* 🌲 **Subtask Tree Ordering:** Processes flat API responses into hierarchical parent-child task structures while maintaining custom visual ordering.
-* 🧠 **Natural Language Processing (NLP):** Built-in date parser extracting temporal expressions like `"today"`, `"tomorrow"`, or `"next monday"` directly from task titles.
-* ⚡ **Actor-Based Background Sync:** Non-blocking async `SyncManager` actor for background sync polling and window focus triggers.
+It wraps OAuth 2.0 PKCE desktop authentication, OS keyring secret storage, resilient HTTP calls (timeouts, singleflight 401 token refresh, bounded exponential backoff on 429/5xx), an offline-first SQLite WAL cache, and natural-language due-date parsing into one cohesive crate.
 
 ---
 
-## 📦 Installation
+## Why `gtasks_core`?
 
-Add `gtasks_core` to your `Cargo.toml`:
+| Capability | `gtasks_core` | Raw `google-tasks1` (codegen) | Hand-rolled `reqwest` |
+| :--- | :--- | :--- | :--- |
+| **Ergonomic Typed Client** | `GoogleTasksClient` + `TaskPatch` builder | Verbose `hyper`/service boilerplate | Manual URLs & pagination |
+| **OAuth 2.0 PKCE + Keyring** | Built-in loopback listener, CSRF `state`, OS secret store | Bring your own `yup-oauth2` setup | Manual PKCE & token refresh |
+| **Resilience & Rate Limits** | 10s/30s timeouts, singleflight 401 refresh, 429/5xx exponential backoff | Minimal defaults | Manual retry loops |
+| **Offline-First SQLite Sync** | Built-in SQLite WAL cache, dirty tracking, soft-delete queue | None | Manual schema & sync |
+| **Testability** | Mockable `TasksApi` & `TaskRepository` traits | Trait-heavy codegen | Hard to mock |
+
+---
+
+## Installation
+
+```bash
+cargo add gtasks_core
+```
+
+Or add to `Cargo.toml`:
 
 ```toml
 [dependencies]
-gtasks_core = "0.1.2"
-tokio = { version = "1.0", features = ["full"] }
+gtasks_core = "0.1.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 chrono = { version = "0.4", features = ["serde"] }
 ```
 
-### System Prerequisites
+### Linux Build Prerequisites
 
-To build system keyring bindings (`keyring`) and OpenSSL dependencies on Linux, install the required development headers:
+Native headers are required for `keyring` (Secret Service) and TLS:
 
 ```bash
 # Ubuntu / Debian
@@ -48,112 +53,95 @@ sudo dnf install @development-tools openssl-devel libsecret-devel
 sudo pacman -S base-devel openssl libsecret
 ```
 
+### OAuth 2.0 Credentials
+
+Provide your Google Cloud OAuth Desktop Client credentials via environment variables (or compile-time `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`):
+
+```bash
+export GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"
+export GOOGLE_CLIENT_SECRET="your-client-secret"
+```
+
 ---
 
-## 🚀 Quickstart
+## Quickstart
 
-### 1. Authenticate & Perform API Operations
+### 1. Authenticate & Manage Tasks (`GoogleTasksClient`)
 
-`obtain_authenticated_client()` automatically retrieves saved credentials from the system keyring, or initiates a browser OAuth PKCE authorization loop if no valid token exists.
-
-```rust
-use gtasks_core::obtain_authenticated_client;
+```rust,no_run
+use gtasks_core::{obtain_authenticated_client, TaskPatch};
 use std::error::Error;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    // 1. Authenticate (Keyring lookup -> Browser PKCE fallback)
-    let mut client = obtain_authenticated_client().await?;
+    // Checks OS keyring -> refreshes token (or evicts revoked token and runs PKCE browser flow)
+    let client = obtain_authenticated_client().await?;
 
-    // 2. Fetch remote task lists
+    // Fetch all task lists (handles nextPageToken pagination automatically)
     let lists = client.get_task_lists().await?;
-    println!("Found {} task lists:", lists.len());
-    
     for list in &lists {
-        println!(" - {} (ID: {})", list.title, list.id);
+        println!("{} ({})", list.title, list.id);
     }
 
-    // 3. Create a new task list
-    let task_list = client
-        .create_task_list("Shopping List")
-        .await?;
-    println!("Created task list: {}", task_list.title);
+    // Create a list and patch a task
+    let list = client.create_task_list("Engineering").await?;
+    let tasks = client.get_tasks(&list.id, false, None).await?;
+    if let Some(first) = tasks.first() {
+        let patch = TaskPatch::new().title("Ship v0.1.3").completed(true);
+        client.patch_task(&list.id, &first.id, &patch).await?;
+    }
 
     Ok(())
 }
 ```
 
-### 2. Offline-First SQLite Synchronization
+### 2. Offline-First SQLite WAL Sync
 
-Use `Database` for local persistence and `sync_remote_to_db` for bidirectional synchronization:
-
-```rust
-use gtasks_core::{obtain_authenticated_client, Database, sync_remote_to_db};
+```rust,no_run
+use gtasks_core::{obtain_authenticated_client, sync_local_to_db, sync_remote_to_db, Database};
 use std::error::Error;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let mut client = obtain_authenticated_client().await?;
+    let client = obtain_authenticated_client().await?;
     let mut db = Database::new("tasks_cache.db")?;
 
-    // Perform bidirectional sync: Local dirty tasks -> Google API -> SQLite
-    sync_remote_to_db(&mut client, &mut db).await?;
+    // Push offline creations/edits/deletions, then pull remote updates
+    sync_local_to_db(&client, &mut db).await?;
+    sync_remote_to_db(&client, &mut db).await?;
 
-    // Query cached tasks offline
-    let tasks = db.get_all_tasks()?;
-    for task in tasks {
-        let status = if task.is_completed { "✓" } else { " " };
-        println!("[{}] {}", status, task.title.unwrap_or_default());
+    for task in db.get_all_tasks()? {
+        let mark = if task.is_completed { "x" } else { " " };
+        println!("[{}] {}", mark, task.title.unwrap_or_default());
     }
 
     Ok(())
 }
 ```
 
----
+### 3. Mockable Sync Testing (`TasksApi` & `TaskRepository`)
 
-## 🏗️ Architecture Overview
-
-```text
-               ┌──────────────────────────────────────────────┐
-               │    Client App (TUI / GUI / CLI Script)       │
-               └──────────────┬────────────────┬──────────────┘
-                              │                │
-            Local Queries &   │                │ Background Events
-            Offline Writes    ▼                ▼
-               ┌────────────────────┐    ┌────────────────────┐
-               │  Database (SQLite) │    │    SyncManager     │
-               └─────────▲──────────┘    └─────────┬──────────┘
-                         │                         │
-                         └──────────┬──────────────┘
-                                    │ Network Sync
-                                    ▼
-               ┌──────────────────────────────────────────────┐
-               │         GoogleTasksClient (REST API)         │
-               └────────────────────┬─────────────────────────┘
-                                    │ HTTPS (Bearer Auth)
-                                    ▼
-               ┌──────────────────────────────────────────────┐
-               │              Google Tasks API                │
-               └──────────────────────────────────────────────┘
-```
-
-The library is organized into specialized modules:
-
-| Module | Description |
-| :--- | :--- |
-| [`api`](https://docs.rs/gtasks_core/latest/gtasks_core/api/index.html) | Direct Google Tasks REST API client with exponential backoff and retry handlers. |
-| [`auth`](https://docs.rs/gtasks_core/latest/gtasks_core/auth/index.html) | OAuth 2.0 PKCE challenge generator, token refresh, and OS keyring persistence. |
-| [`db`](https://docs.rs/gtasks_core/latest/gtasks_core/db/index.html) | Thread-safe SQLite schema, CRUD operations, transactions, and soft-delete queues. |
-| [`sync`](https://docs.rs/gtasks_core/latest/gtasks_core/sync/index.html) | MPSC actor managing active/idle sync interval loops and window state updates. |
-| [`util`](https://docs.rs/gtasks_core/latest/gtasks_core/util/index.html) | Natural language date parsing and hierarchical task tree layout algorithms. |
+`sync_remote_to_db_delta_with` and `sync_local_to_db_with` accept generic `TasksApi` and `TaskRepository` implementations so downstream apps can test sync logic offline with `Database::new(":memory:")` and mock API clients.
 
 ---
 
-## 🤝 Contributing
+## Exported API Quick Reference
 
-Contributions, issues, and feature requests are welcome! Feel free to check the [issues page](https://github.com/MCR-Project/google-tasks-gui/issues).
+| Symbol | Kind | Purpose |
+| :--- | :--- | :--- |
+| `obtain_authenticated_client` | Async fn | Keyring refresh -> PKCE browser fallback, returns `GoogleTasksClient` |
+| `GoogleTasksClient` | Struct | Async Google Tasks v1 REST client with timeouts, 401 refresh, 429/5xx backoff |
+| `TasksApi` / `TaskRepository` | Traits | Async API and SQLite repository abstractions for dependency injection & testing |
+| `TaskPatch` / `TaskStatus` | Struct / Enum | Partial `PATCH` builder and `"needsAction"` / `"completed"` mapping |
+| `Database` | Struct | Thread-safe SQLite WAL cache with dirty tracking and soft-delete queue |
+| `sync_remote_to_db` / `sync_remote_to_db_delta` | Async fns | Bounded-concurrency pull sync into SQLite (fails explicitly on partial list errors) |
+| `sync_local_to_db` | Async fn | Pushes offline list creations, task creations/patches, and soft deletions |
+| `SyncManager` | Struct | Tokio `mpsc` actor managing 30s active / 180s idle sync intervals |
+| `parse_nlp_task` | Fn | Word-boundary NLP parser extracting `"today"`, `"tomorrow"`, `"next week"`, weekdays |
+| `order_tasks_hierarchically` | Fn | Deterministic parent-child subtask tree ordering |
 
-## 📄 License
+---
 
-Distributed under the **MIT License**. See `LICENSE.md` for details.
+## License
+
+MIT — see `LICENSE.md` in the [repository](https://github.com/MCR-Project/google-tasks-gui).

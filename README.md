@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Language: Rust](https://img.shields.io/badge/Language-Rust-orange.svg)](https://www.rust-lang.org/)
-[![Build Status](https://img.shields.io/badge/Build-Passing-brightgreen.svg)](https://github.com/MCR-Project/google-tasks-gui)
+[![CI](https://img.shields.io/github/actions/workflow/status/MCR-Project/google-tasks-gui/ci.yml?branch=main)](https://github.com/MCR-Project/google-tasks-gui/actions/workflows/ci.yml)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-blue.svg)](https://www.kernel.org/)
 
 > A modern, fast, offline-first **Google Tasks** desktop client & terminal dashboard for Linux built with **Rust**.
@@ -67,9 +67,9 @@ For full details, please review our complete [Privacy Policy](./PRIVACY.html).
 
 The repository is structured as a Rust Cargo Workspace:
 
-- [`crates/gtasks_core`](file:///home/alex_insc/project/gtasks-tui/crates/gtasks_core) - Core business logic, OAuth 2.0 PKCE flow, SQLite database persistence, background sync worker, and natural language date parser.
-- [`crates/gtasks_tui`](file:///home/alex_insc/project/gtasks-tui/crates/gtasks_tui) - Terminal dashboard application powered by Ratatui & Crossterm.
-- [`crates/gtasks_gui`](file:///home/alex_insc/project/gtasks-tui/crates/gtasks_gui) - Native Linux desktop GUI built with Relm4 (GTK4 / Libadwaita).
+- [`crates/gtasks_core`](./crates/gtasks_core) - Core business logic, OAuth 2.0 PKCE flow, SQLite WAL database persistence, background sync worker, and natural language date parser.
+- [`crates/gtasks_tui`](./crates/gtasks_tui) - Terminal dashboard application powered by Ratatui & Crossterm.
+- [`crates/gtasks_gui`](./crates/gtasks_gui) - Native Linux desktop GUI built with Relm4 (GTK4 / Libadwaita).
 
 ---
 

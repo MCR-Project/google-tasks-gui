@@ -2,6 +2,7 @@ use crate::api::{TaskList, TaskLocal};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, Result};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 fn row_to_task_local(row: &rusqlite::Row<'_>) -> Result<TaskLocal> {
     let is_completed_int: i32 = row.get(3)?;
@@ -47,6 +48,7 @@ fn row_to_task_local(row: &rusqlite::Row<'_>) -> Result<TaskLocal> {
     })
 }
 
+/// Thread-safe embedded SQLite cache for offline-first task and list persistence.
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
@@ -61,9 +63,14 @@ impl Database {
         })
     }
 
+    /// Opens or creates a SQLite cache at `db_path`, enabling foreign keys, a 5s busy timeout, and WAL mode.
     pub fn new(db_path: &str) -> Result<Self> {
         let conn = Connection::open(db_path)?;
         conn.execute("PRAGMA foreign_keys = ON;", [])?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        if db_path != ":memory:" {
+            let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        }
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -116,7 +123,7 @@ impl Database {
     }
 
     fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool> {
-        let mut stmt = conn.prepare(&format!("PRAGMA table_info({})", table))?;
+        let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let name: String = row.get(1)?;
@@ -127,6 +134,7 @@ impl Database {
         Ok(false)
     }
 
+    /// Upserts remote task lists into the local cache.
     pub fn save_task_lists(&self, task_lists: &[TaskList]) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -141,6 +149,7 @@ impl Database {
         Ok(())
     }
 
+    /// Returns all cached task lists.
     pub fn get_task_lists(&self) -> Result<Vec<TaskList>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare("SELECT id, title, updated FROM task_lists")?;
@@ -159,6 +168,7 @@ impl Database {
         Ok(task_lists)
     }
 
+    /// Returns task lists created offline that have not yet been synced to Google Tasks.
     pub fn get_dirty_task_lists(&self) -> Result<Vec<TaskList>> {
         let conn = self.lock_conn()?;
         let mut stmt = conn.prepare(
@@ -179,6 +189,7 @@ impl Database {
         Ok(task_lists)
     }
 
+    /// Deletes a task list and its child tasks from the local cache.
     pub fn delete_task_list_db(&self, list_id: &str) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -188,6 +199,7 @@ impl Database {
         Ok(())
     }
 
+    /// Replaces a temporary local list ID with the remote ID assigned by Google Tasks.
     pub fn migrate_local_list_id(&self, old_list_id: &str, new_list: &TaskList) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -204,6 +216,7 @@ impl Database {
         Ok(())
     }
 
+    /// Marks a task as soft-deleted locally so the next sync removes it remotely.
     pub fn mark_task_deleted(&self, task_id: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute(
@@ -213,22 +226,26 @@ impl Database {
         Ok(())
     }
 
+    /// Clears the dirty flag on a task after successful remote synchronization.
     pub fn mark_task_clean(&self, task_id: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute("UPDATE tasks SET dirty = 0 WHERE id = ?1", params![task_id])?;
         Ok(())
     }
 
+    /// Permanently deletes a task row from SQLite.
     pub fn purge_task(&self, task_id: &str) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute("DELETE FROM tasks WHERE id = ?1", params![task_id])?;
         Ok(())
     }
 
+    /// Returns tasks marked for deletion pending remote synchronization.
     pub fn get_pending_deletions(&self) -> Result<Vec<TaskLocal>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("
-        SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE is_deleted = 1")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE is_deleted = 1",
+        )?;
 
         let task_iter = stmt.query_map([], row_to_task_local)?;
 
@@ -239,10 +256,12 @@ impl Database {
         Ok(tasks)
     }
 
+    /// Returns all non-deleted tasks belonging to `list_id`.
     pub fn get_tasks_for_list(&self, list_id: &str) -> Result<Vec<TaskLocal>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("
-        SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE list_id = ?1 AND is_deleted = 0")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE list_id = ?1 AND is_deleted = 0",
+        )?;
 
         let task_iter = stmt.query_map(params![list_id], row_to_task_local)?;
 
@@ -254,10 +273,12 @@ impl Database {
         Ok(tasks)
     }
 
+    /// Returns all non-deleted tasks across all cached lists.
     pub fn get_all_tasks(&self) -> Result<Vec<TaskLocal>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("
-        SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE is_deleted = 0")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE is_deleted = 0",
+        )?;
 
         let task_iter = stmt.query_map([], row_to_task_local)?;
 
@@ -269,6 +290,7 @@ impl Database {
         Ok(tasks)
     }
 
+    /// Upserts tasks inside a transaction while protecting unsynced local (`dirty = 1`) edits.
     pub fn save_tasks(&self, tasks: &[TaskLocal]) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -277,25 +299,24 @@ impl Database {
             let due_str = task.due.map(|d| d.to_rfc3339());
             let completed_str = task.completed.map(|c| c.to_rfc3339());
             let updated_str = task.updated.map(|u| u.to_rfc3339());
-            let is_completed_int = if task.is_completed { 1 } else { 0 };
-            let is_dirty_int = if task.is_dirty { 1 } else { 0 };
-            let is_deleted_int = if task.is_deleted { 1 } else { 0 };
+            let is_completed_int = i32::from(task.is_completed);
+            let is_dirty_int = i32::from(task.is_dirty);
+            let is_deleted_int = i32::from(task.is_deleted);
             tx.execute(
-                "INSERT INTO tasks (id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted) 
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) 
-                ON CONFLICT(id) DO UPDATE SET 
-                    list_id = excluded.list_id, 
-                    title = excluded.title, 
-                    is_completed = excluded.is_completed, 
-                    notes = excluded.notes, 
-                    due = excluded.due, 
-                    completed = excluded.completed, 
-                    parent = excluded.parent, 
+                "INSERT INTO tasks (id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                ON CONFLICT(id) DO UPDATE SET
+                    list_id = excluded.list_id,
+                    title = excluded.title,
+                    is_completed = excluded.is_completed,
+                    notes = excluded.notes,
+                    due = excluded.due,
+                    completed = excluded.completed,
+                    parent = excluded.parent,
                     updated = excluded.updated,
                     dirty = excluded.dirty,
                     is_deleted = excluded.is_deleted
                 WHERE excluded.dirty = 1 OR (tasks.dirty = 0 AND (excluded.updated >= tasks.updated OR tasks.updated IS NULL))",
-
                 params![
                     task.id,
                     task.list_id,
@@ -315,6 +336,7 @@ impl Database {
         Ok(())
     }
 
+    /// Permanently deletes the specified task IDs from SQLite inside a transaction.
     pub fn delete_tasks_db(&self, task_ids: &[String]) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
@@ -327,9 +349,12 @@ impl Database {
         Ok(())
     }
 
+    /// Returns all non-deleted tasks with pending local changes (`dirty = 1`).
     pub fn get_dirty_task(&self) -> Result<Vec<TaskLocal>> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE dirty = 1 AND is_deleted = 0")?;
+        let mut stmt = conn.prepare(
+            "SELECT id, list_id, title, is_completed, notes, due, completed, parent, updated, dirty, is_deleted FROM tasks WHERE dirty = 1 AND is_deleted = 0",
+        )?;
 
         let task_iter = stmt.query_map([], row_to_task_local)?;
 
@@ -340,6 +365,7 @@ impl Database {
         Ok(tasks)
     }
 
+    /// Counts uncompleted, non-deleted tasks for `list_id`.
     pub fn get_uncompleted_count_for_list(&self, list_id: &str) -> Result<usize> {
         let conn = self.lock_conn()?;
         let count: usize = conn.query_row(
@@ -350,6 +376,7 @@ impl Database {
         Ok(count)
     }
 
+    /// Counts all uncompleted, non-deleted tasks across every cached list.
     pub fn get_all_uncompleted_count(&self) -> Result<usize> {
         let conn = self.lock_conn()?;
         let count: usize = conn.query_row(
@@ -360,6 +387,7 @@ impl Database {
         Ok(count)
     }
 
+    /// Counts uncompleted, non-deleted tasks prefixed with the star marker (`⭐ `).
     pub fn get_starred_uncompleted_count(&self) -> Result<usize> {
         let conn = self.lock_conn()?;
         let count: usize = conn.query_row(
@@ -371,13 +399,16 @@ impl Database {
     }
 }
 
+/// Persistence abstraction used by sync routines to allow in-memory or mock repositories.
 pub trait TaskRepository: Send + Sync {
     fn save_task_lists(&self, task_lists: &[TaskList]) -> crate::Result<()>;
     fn get_task_lists(&self) -> crate::Result<Vec<TaskList>>;
     fn get_dirty_task_lists(&self) -> crate::Result<Vec<TaskList>>;
     fn delete_task_list_db(&self, list_id: &str) -> crate::Result<()>;
+    fn migrate_local_list_id(&self, old_list_id: &str, new_list: &TaskList) -> crate::Result<()>;
     fn get_tasks_for_list(&self, list_id: &str) -> crate::Result<Vec<TaskLocal>>;
     fn get_dirty_task(&self) -> crate::Result<Vec<TaskLocal>>;
+    fn get_pending_deletions(&self) -> crate::Result<Vec<TaskLocal>>;
     fn save_tasks(&self, tasks: &[TaskLocal]) -> crate::Result<()>;
     fn mark_task_clean(&self, task_id: &str) -> crate::Result<()>;
     fn purge_task(&self, task_id: &str) -> crate::Result<()>;
@@ -396,11 +427,17 @@ impl TaskRepository for Database {
     fn delete_task_list_db(&self, list_id: &str) -> crate::Result<()> {
         self.delete_task_list_db(list_id).map_err(Into::into)
     }
+    fn migrate_local_list_id(&self, old_list_id: &str, new_list: &TaskList) -> crate::Result<()> {
+        self.migrate_local_list_id(old_list_id, new_list).map_err(Into::into)
+    }
     fn get_tasks_for_list(&self, list_id: &str) -> crate::Result<Vec<TaskLocal>> {
         self.get_tasks_for_list(list_id).map_err(Into::into)
     }
     fn get_dirty_task(&self) -> crate::Result<Vec<TaskLocal>> {
         self.get_dirty_task().map_err(Into::into)
+    }
+    fn get_pending_deletions(&self) -> crate::Result<Vec<TaskLocal>> {
+        self.get_pending_deletions().map_err(Into::into)
     }
     fn save_tasks(&self, tasks: &[TaskLocal]) -> crate::Result<()> {
         self.save_tasks(tasks).map_err(Into::into)
@@ -412,7 +449,6 @@ impl TaskRepository for Database {
         self.purge_task(task_id).map_err(Into::into)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -448,7 +484,6 @@ mod tests {
         };
         db.save_task_lists(&[list]).expect("save list failed");
 
-        // 1. Create a local task that is dirty (dirty = 1)
         let local_task = TaskLocal {
             id: "t1".into(),
             list_id: "l1".into(),
@@ -464,12 +499,10 @@ mod tests {
         };
         db.save_tasks(&[local_task]).expect("save local task failed");
 
-        // Verify it is dirty
         let dirty_tasks = db.get_dirty_task().expect("get dirty tasks failed");
         assert_eq!(dirty_tasks.len(), 1);
         assert_eq!(dirty_tasks[0].title.as_deref(), Some("Local Unsynced Title"));
 
-        // 2. Incoming remote update with dirty = false (simulating sync_remote_to_db)
         let remote_task = TaskLocal {
             id: "t1".into(),
             list_id: "l1".into(),
@@ -485,16 +518,13 @@ mod tests {
         };
         db.save_tasks(&[remote_task]).expect("save remote task failed");
 
-        // 3. Verify local dirty task title and dirty status were preserved
         let tasks = db.get_tasks_for_list("l1").expect("get tasks failed");
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].title.as_deref(), Some("Local Unsynced Title"));
         assert!(tasks[0].is_dirty);
 
-        // 4. Mark clean and save remote update
         db.mark_task_clean("t1").expect("mark task clean failed");
-        let clean_tasks = db.get_dirty_task().expect("get dirty tasks failed");
-        assert!(clean_tasks.is_empty());
+        assert!(db.get_dirty_task().expect("get dirty tasks failed").is_empty());
 
         let remote_task_after = TaskLocal {
             id: "t1".into(),
@@ -515,5 +545,56 @@ mod tests {
         assert_eq!(updated_tasks[0].title.as_deref(), Some("Remote Title"));
         assert!(!updated_tasks[0].is_dirty);
     }
-}
 
+    #[test]
+    fn test_pending_deletions_and_migrate_local_list_id() {
+        let db = Database::new(":memory:").expect("failed to create memory db");
+        let local_list = TaskList {
+            id: "list_123".into(),
+            title: "Offline List".into(),
+            updated: None,
+        };
+        db.save_task_lists(&[local_list]).expect("save local list failed");
+        assert_eq!(db.get_dirty_task_lists().expect("dirty lists").len(), 1);
+
+        let task = TaskLocal {
+            id: "t1".into(),
+            list_id: "list_123".into(),
+            title: Some("Task in local list".into()),
+            is_completed: false,
+            notes: None,
+            due: None,
+            completed: None,
+            parent: None,
+            updated: None,
+            is_dirty: true,
+            is_deleted: false,
+        };
+        db.save_tasks(&[task]).expect("save task failed");
+
+        let remote_list = TaskList {
+            id: "remote_list_abc".into(),
+            title: "Offline List".into(),
+            updated: None,
+        };
+        db.migrate_local_list_id("list_123", &remote_list)
+            .expect("migrate failed");
+
+        let lists = db.get_task_lists().expect("get lists");
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0].id, "remote_list_abc");
+        assert!(db.get_dirty_task_lists().expect("dirty lists").is_empty());
+
+        let migrated_tasks = db.get_tasks_for_list("remote_list_abc").expect("tasks");
+        assert_eq!(migrated_tasks.len(), 1);
+
+        db.mark_task_deleted("t1").expect("mark deleted");
+        assert!(db.get_tasks_for_list("remote_list_abc").expect("tasks").is_empty());
+        let pending = db.get_pending_deletions().expect("pending deletions");
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, "t1");
+
+        db.purge_task("t1").expect("purge");
+        assert!(db.get_pending_deletions().expect("pending deletions").is_empty());
+    }
+}

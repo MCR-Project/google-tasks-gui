@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  gtasks-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsecret-1-dev libssl-dev pkg-config libsqlite3-dev
+
+      - name: Install Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Clippy Check
+        run: cargo clippy -p gtasks_core --all-targets -- -D warnings
+
+      - name: Run Unit & Doc Tests
+        run: cargo test -p gtasks_core
+
+      - name: Build Documentation
+        run: cargo doc -p gtasks_core --no-deps
